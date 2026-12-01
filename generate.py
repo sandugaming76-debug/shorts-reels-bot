@@ -4,7 +4,6 @@ import os
 import random
 import re
 import subprocess
-import sys
 import urllib.parse
 from pathlib import Path
 
@@ -21,7 +20,6 @@ WORK_DIR.mkdir(exist_ok=True)
 
 YT_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 
-# Public-domain Golden Age comic searches (matching Comic Book Plus catalog)
 COMIC_TOPICS = [
     "golden age sci fi comic",
     "golden age mystery comic",
@@ -40,7 +38,6 @@ def require_env(name: str) -> str:
 
 
 def fetch_public_domain_comic() -> dict:
-    """Fetches a random public-domain Golden Age comic issue & page URLs from Internet Archive."""
     headers = {"User-Agent": "Mozilla/5.0"}
     query_topic = random.choice(COMIC_TOPICS)
     search_url = (
@@ -56,7 +53,7 @@ def fetch_public_domain_comic() -> dict:
     docs = resp.json().get("response", {}).get("docs", [])
     random.shuffle(docs)
 
-    for doc in docs[:10]:
+    for doc in docs[:12]:
         identifier = doc.get("identifier")
         if not identifier:
             continue
@@ -64,10 +61,8 @@ def fetch_public_domain_comic() -> dict:
         try:
             meta_resp = requests.get(meta_url, headers=headers, timeout=20)
             meta_resp.raise_for_status()
-            meta = meta_resp.json()
-            files = meta.get("files", [])
+            files = meta_resp.json().get("files", [])
 
-            # Find JP2 or JPG comic page files (skip cover page 0000)
             page_files = sorted(
                 [
                     f["name"]
@@ -77,9 +72,8 @@ def fetch_public_domain_comic() -> dict:
                 ]
             )
 
-            # Use internal story pages (indices 2 to 6) if available
             story_pages = page_files[2:7] if len(page_files) >= 7 else page_files[1:5]
-            if len(story_pages) >= 3:
+            if len(story_pages) >= 4:
                 page_urls = [
                     f"https://archive.org/download/{identifier}/{urllib.parse.quote(p)}"
                     for p in story_pages[:4]
@@ -113,18 +107,17 @@ def download_comic_pages(page_urls: list[str]) -> list[Path]:
 def generate_comic_narration(api_key: str, comic: dict) -> dict:
     client = genai.Client(api_key=api_key)
     prompt = (
-        f"You are narrating a fast-paced, dramatic 25-32 second YouTube Short recapping a real "
-        f"public-domain Golden Age comic book.\n"
+        f"Create a dramatic 25-32 second YouTube Short script recapping a public-domain Golden Age comic.\n"
         f"Comic Title: {comic['title']} ({comic['year']})\n"
-        f"Archive Description: {comic['description']}\n\n"
-        "Write an exciting, hooked narration (65-80 spoken words) that introduces this vintage comic "
-        "issue and builds suspense like a comic recap Short. "
-        "Return ONLY valid JSON (no markdown fences) with this exact structure:\n"
+        f"Context: {comic['description']}\n\n"
+        "Write 65-80 spoken words that sound like an exciting comic narrator with brief dramatic dialogue lines "
+        "(do not put speaker labels like 'Narrator:' that should be spoken aloud; keep the text natural for voiceover).\n"
+        "Return ONLY valid JSON (no markdown fences):\n"
         "{\n"
         '  "yt_title": "Catchy Comic Story Title #Shorts",\n'
-        '  "yt_description": "Short engaging description crediting public domain classic comics #Shorts #Comics",\n'
-        '  "tags": ["shorts", "comics", "goldenagecomics", "comicrecap"],\n'
-        '  "narration": "Full spoken voiceover text."\n'
+        '  "yt_description": "Short description crediting public domain classic comics #Shorts #Comics",\n'
+        '  "tags": ["shorts", "comics", "goldenagecomics", "motioncomic"],\n'
+        '  "narration": "Full spoken voiceover and dialogue lines."\n'
         "}"
     )
 
@@ -152,47 +145,12 @@ def generate_comic_narration(api_key: str, comic: dict) -> dict:
 
 
 def format_srt_time(seconds: float) -> str:
+    seconds = max(seconds, 0.0)
     hrs = int(seconds // 3600)
     mins = int((seconds % 3600) // 60)
     secs = int(seconds % 60)
     millis = int(round((seconds - int(seconds)) * 1000))
     return f"{hrs:02d}:{mins:02d}:{secs:02d},{millis:03d}"
-
-
-async def generate_voice_and_subtitles(narration: str, out_mp3: Path, out_srt: Path) -> None:
-    """Generates voiceover MP3 and synced 3-4 word caption chunks in SRT format."""
-    communicate = edge_tts.Communicate(text=narration, voice="en-US-AndrewNeural")
-    audio_bytes = bytearray()
-    word_timings = []
-
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            audio_bytes.extend(chunk["data"])
-        elif chunk["type"] == "WordBoundary":
-            start_sec = chunk["offset"] / 10_000_000.0
-            dur_sec = chunk["duration"] / 10_000_000.0
-            word_timings.append((start_sec, start_sec + dur_sec, chunk["text"]))
-
-    out_mp3.write_bytes(bytes(audio_bytes))
-
-    # Group into punchy 3-word Shorts captions
-    srt_lines = []
-    chunk_size = 3
-    idx = 1
-    for i in range(0, len(word_timings), chunk_size):
-        group = word_timings[i : i + chunk_size]
-        start_t = group[0][0]
-        end_t = group[-1][1]
-        caption_text = " ".join(w[2] for w in group).upper()
-        srt_lines.append(f"{idx}\n{format_srt_time(start_t)} --> {format_srt_time(end_t)}\n{caption_text}\n")
-        idx += 1
-
-    # Fallback if WordBoundary events were empty
-    if not srt_lines:
-        srt_lines.append(f"1\n00:00:00,000 --> 00:00:25,000\n{narration[:90].upper()}\n")
-
-    out_srt.write_text("\n".join(srt_lines), encoding="utf-8")
-    print(f"Generated voiceover ({out_mp3}) and {idx - 1} subtitle cues ({out_srt})", flush=True)
 
 
 def get_audio_duration(audio_path: Path) -> float:
@@ -210,87 +168,147 @@ def get_audio_duration(audio_path: Path) -> float:
     return max(float(res.stdout.strip()), 8.0)
 
 
-def render_comic_short(image_paths: list[Path], audio_path: Path, srt_path: Path, output_mp4: Path) -> None:
-    print("Rendering vertical comic video with burned-in subtitles...", flush=True)
+async def generate_voice_and_subtitles(narration: str, out_mp3: Path, out_srt: Path) -> None:
+    communicate = edge_tts.Communicate(text=narration, voice="en-US-AndrewNeural")
+    audio_bytes = bytearray()
+    word_timings = []
+
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio_bytes.extend(chunk["data"])
+        elif chunk["type"] == "WordBoundary":
+            start_sec = chunk["offset"] / 10_000_000.0
+            dur_sec = chunk["duration"] / 10_000_000.0
+            word_timings.append((start_sec, max(start_sec + dur_sec, start_sec + 0.25), chunk["text"]))
+
+    out_mp3.write_bytes(bytes(audio_bytes))
+    duration = get_audio_duration(out_mp3)
+
+    # Fallback to proportional word timing if WordBoundary events were sparse
+    words = narration.split()
+    if len(word_timings) < max(len(words) // 2, 1) and words:
+        step = duration / len(words)
+        word_timings = [(i * step, (i + 1) * step, w) for i, w in enumerate(words)]
+
+    srt_blocks = []
+    chunk_size = 4
+    cue_num = 1
+    for i in range(0, len(word_timings), chunk_size):
+        group = word_timings[i : i + chunk_size]
+        start_t = group[0][0]
+        end_t = min(group[-1][1], duration)
+        if end_t <= start_t:
+            end_t = min(start_t + 0.8, duration)
+        caption = " ".join(item[2] for item in group)
+        srt_blocks.append(f"{cue_num}\n{format_srt_time(start_t)} --> {format_srt_time(end_t)}\n{caption}\n")
+        cue_num += 1
+
+    out_srt.write_text("\n".join(srt_blocks), encoding="utf-8")
+    print(f"Wrote {cue_num - 1} synced subtitle blocks to {out_srt}", flush=True)
+
+
+def render_motion_comic(image_paths: list[Path], audio_path: Path, srt_path: Path, output_mp4: Path) -> None:
+    print("Rendering 3D-style parallax motion comic with captions...", flush=True)
     total_duration = get_audio_duration(audio_path)
-    per_clip = total_duration / len(image_paths)
+    overlap = 0.45
+    num_clips = len(image_paths)
+    clip_dur = (total_duration + overlap * (num_clips - 1)) / num_clips
     fps = 24
-    frames_per_clip = max(int(per_clip * fps), 24)
+    frames = max(int(clip_dur * fps), 24)
+
+    # Varied camera pan, zoom, and subtle 3D perspective tilt per panel
+    motion_presets = [
+        (
+            "z='1.05+0.15*on/240':x='(iw-iw/zoom)*0.25':y='(ih-ih/zoom)*(on/240)'",
+            "perspective=x0=0:y0=0:x1=W:y1=H*0.04:x2=0:y2=H:x3=W:y3=H*0.96:sense=destination",
+        ),
+        (
+            "z='1.18-0.12*on/240':x='(iw-iw/zoom)*(1-on/240)':y='(ih-ih/zoom)*0.3'",
+            "perspective=x0=W*0.04:y0=0:x1=W:y1=0:x2=W*0.04:y2=H:x3=W:y3=H:sense=destination",
+        ),
+        (
+            "z='1.04+0.16*on/240':x='(iw-iw/zoom)*(on/240)':y='(ih-ih/zoom)*0.75'",
+            "perspective=x0=0:y0=H*0.04:x1=W:y1=0:x2=0:y2=H*0.96:x3=W:y3=H:sense=destination",
+        ),
+        (
+            "z='1.06+0.14*on/240':x='(iw-iw/zoom)*0.5':y='(ih-ih/zoom)*(1-on/240)'",
+            "perspective=x0=0:y0=0:x1=W*0.96:y1=H*0.04:x2=0:y2=H:x3=W*0.96:y3=H*0.96:sense=destination",
+        ),
+    ]
 
     clip_files = []
     for idx, img in enumerate(image_paths):
-        clip_path = WORK_DIR / f"clip_{idx}.mp4"
-        # Pan/zoom smoothly across the comic page so panels feel dynamic
+        clip_path = WORK_DIR / f"motion_clip_{idx}.mp4"
+        zp_expr, persp_expr = motion_presets[idx % len(motion_presets)]
         vf = (
-            f"scale=1080:1920:force_original_aspect_ratio=increase,"
-            f"crop=1080:1920,"
-            f"zoompan=z='min(zoom+0.0012,1.18)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames_per_clip}:s=1080x1920:fps={fps},"
-            f"format=yuv420p"
+            f"scale=1280:2272:force_original_aspect_ratio=increase,"
+            f"crop=1280:2272,"
+            f"zoompan={zp_expr}:d={frames}:s=1080x1920:fps={fps},"
+            f"{persp_expr},"
+            f"scale=1080:1920,format=yuv420p"
         )
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loop",
-            "1",
-            "-i",
-            str(img),
-            "-vf",
-            vf,
-            "-t",
-            f"{per_clip:.3f}",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "23",
-            str(clip_path),
-        ]
-        subprocess.run(cmd, check=True)
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loop",
+                "1",
+                "-i",
+                str(img),
+                "-vf",
+                vf,
+                "-t",
+                f"{clip_dur:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-crf",
+                "23",
+                str(clip_path),
+            ],
+            check=True,
+        )
         clip_files.append(clip_path)
 
-    concat_list = WORK_DIR / "clips.txt"
-    concat_list.write_text(
-        "\n".join(f"file '{c.resolve()}'" for c in clip_files) + "\n",
-        encoding="utf-8",
-    )
+    # Chain clips with smooth crossfade transitions
+    inputs = []
+    for c in clip_files:
+        inputs.extend(["-i", str(c)])
 
-    merged_video = WORK_DIR / "merged_silent.mp4"
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
-            "-i",
-            str(concat_list),
-            "-c",
-            "copy",
-            str(merged_video),
-        ],
-        check=True,
-    )
+    filter_parts = []
+    prev_label = "[0:v]"
+    for i in range(1, len(clip_files)):
+        offset = max(i * (clip_dur - overlap), 0.1)
+        out_label = f"[v{i}]"
+        filter_parts.append(
+            f"{prev_label}[{i}:v]xfade=transition=fade:duration={overlap}:offset={offset:.3f}{out_label}"
+        )
+        prev_label = out_label
 
-    # Burn bold centered subtitles onto the vertical video
     escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:")
-    subtitle_style = (
-        "FontName=DejaVu Sans,FontSize=18,Bold=1,"
-        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BackColour=&H80000000,"
-        "BorderStyle=1,Outline=3,Shadow=1,Alignment=2,MarginV=120"
+    style = (
+        "FontName=DejaVu Sans,FontSize=17,Bold=1,"
+        "PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BackColour=&H99000000,"
+        "BorderStyle=3,Outline=2,Shadow=1,Alignment=2,MarginV=130"
+    )
+    filter_parts.append(
+        f"{prev_label}subtitles='{escaped_srt}':force_style='{style}',format=yuv420p[vout]"
     )
 
     subprocess.run(
         [
             "ffmpeg",
             "-y",
-            "-i",
-            str(merged_video),
+            *inputs,
             "-i",
             str(audio_path),
-            "-vf",
-            f"subtitles='{escaped_srt}':force_style='{subtitle_style}'",
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            "[vout]",
+            "-map",
+            f"{len(clip_files)}:a",
             "-c:v",
             "libx264",
             "-preset",
@@ -306,7 +324,7 @@ def render_comic_short(image_paths: list[Path], audio_path: Path, srt_path: Path
         ],
         check=True,
     )
-    print(f"Rendered subtitled comic Short: {output_mp4}", flush=True)
+    print(f"Rendered final video: {output_mp4}", flush=True)
 
 
 def upload_to_youtube_short(video_path: Path, story: dict) -> str:
@@ -331,7 +349,7 @@ def upload_to_youtube_short(video_path: Path, story: dict) -> str:
             "title": story["title"],
             "description": story["description"],
             "tags": story["tags"],
-            "categoryId": "24",  # Entertainment
+            "categoryId": "24",
         },
         "status": {
             "privacyStatus": "public",
@@ -369,7 +387,7 @@ def main() -> None:
     asyncio.run(generate_voice_and_subtitles(story["narration"], voice_mp3, subs_srt))
 
     final_mp4 = WORK_DIR / "short.mp4"
-    render_comic_short(pages, voice_mp3, subs_srt, final_mp4)
+    render_motion_comic(pages, voice_mp3, subs_srt, final_mp4)
     upload_to_youtube_short(final_mp4, story)
 
 

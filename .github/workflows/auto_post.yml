@@ -2,13 +2,12 @@ name: Auto Post YouTube Shorts Every 6 Hours
 
 on:
   schedule:
-    - cron: '0 */6 * * *' # Runs every 6 hours in UTC
-  workflow_dispatch: # Allows manual testing from the Actions tab
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
 
 jobs:
   generate-and-upload:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -25,9 +24,6 @@ jobs:
 
       - name: Install FFmpeg, fonts, and fallback TTS
         run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core espeak-ng
-
-      - name: Verify FFmpeg is available
-        run: ffmpeg -version | head -n 1
 
       - name: Run story generator and uploader
         env:

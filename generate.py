@@ -6,7 +6,6 @@ import sys
 import urllib.parse
 from pathlib import Path
 
-import edge_tts
 import googleapiclient.discovery
 import requests
 from google import genai
@@ -47,7 +46,6 @@ def generate_story_plan(api_key: str) -> dict:
         "}"
     )
 
-    # Try current Flash model first, with fallback if needed
     for model_name in ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash"):
         try:
             response = client.models.generate_content(
@@ -108,10 +106,6 @@ def download_images(prompts: list[str]) -> list[Path]:
 
     return image_paths
 
-async def create_voiceover(narration: str, out_mp3: Path) -> None:
-    communicate = edge_tts.Communicate(text=narration, voice="en-US-AndrewNeural")
-    await communicate.save(str(out_mp3))
-
 
 def get_audio_duration(audio_path: Path) -> float:
     cmd = [
@@ -137,7 +131,6 @@ def render_vertical_video(image_paths: list[Path], audio_path: Path, output_mp4:
     clip_files = []
     for idx, img in enumerate(image_paths):
         clip_path = WORK_DIR / f"clip_{idx}.mp4"
-        # Smooth zoom-in motion on 1080x1920 vertical canvas
         vf = (
             f"scale=1080:1920:force_original_aspect_ratio=increase,"
             f"crop=1080:1920,"
@@ -233,7 +226,7 @@ def upload_to_youtube_short(video_path: Path, story: dict) -> str:
             "title": story["title"],
             "description": story["description"],
             "tags": story["tags"],
-            "categoryId": "22",  # People & Blogs
+            "categoryId": "22",
         },
         "status": {
             "privacyStatus": "public",
@@ -255,7 +248,6 @@ def upload_to_youtube_short(video_path: Path, story: dict) -> str:
 
 def main() -> None:
     gemini_key = require_env("GEMINI_API_KEY")
-    # Ensure YouTube secrets exist before spending time rendering
     require_env("YT_CLIENT_ID")
     require_env("YT_CLIENT_SECRET")
     require_env("YT_REFRESH_TOKEN")
@@ -266,13 +258,17 @@ def main() -> None:
     images = download_images(story["image_prompts"])
     voice_mp3 = WORK_DIR / "voiceover.mp3"
     subprocess.run(
-        [sys.executable, "-c", f"""
-import asyncio, edge_tts
-async def run():
-    c = edge_tts.Communicate({json.dumps(story["narration"])}, "en-US-AndrewNeural")
-    await c.save({json.dumps(str(voice_mp3))})
-asyncio.run(run())
-"""],
+        [
+            sys.executable,
+            "-c",
+            (
+                "import asyncio, edge_tts\n"
+                "async def run():\n"
+                f"    c = edge_tts.Communicate({json.dumps(story['narration'])}, 'en-US-AndrewNeural')\n"
+                f"    await c.save({json.dumps(str(voice_mp3))})\n"
+                "asyncio.run(run())"
+            ),
+        ],
         check=True,
     )
 

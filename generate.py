@@ -162,29 +162,49 @@ def generate_comic_narration(api_key: str, comic: dict) -> dict:
         "}"
     )
 
-    for model_name in ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash"):
-        try:
-            print(f"Generating comic script with {model_name}...", flush=True)
-            response = client.models.generate_content(model=model_name, contents=prompt)
-            raw_text = (response.text or "").strip()
-            cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
-            data = json.loads(cleaned)
-            if data.get("narration"):
-                title = str(data.get("yt_title", f"{comic['title']} #Shorts"))[:95]
-                if "#shorts" not in title.lower():
-                    title = f"{title} #Shorts"[:100]
-                return {
-                    "title": title,
-                    "description": str(data.get("yt_description", "Public domain comic recap #Shorts")),
-                    "tags": [str(t) for t in data.get("tags", ["shorts", "comics"])][:10],
-                    "narration": str(data["narration"]).strip(),
-                }
-        except Exception as exc:
-            print(f"Model {model_name} failed: {exc}", flush=True)
+    candidate_models = (
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-flash-latest",
+    )
 
-    raise RuntimeError("Failed to generate comic narration from Gemini.")
+    for model_name in candidate_models:
+        for attempt in range(2):
+            try:
+                print(f"Generating comic script with {model_name} (attempt {attempt + 1})...", flush=True)
+                response = client.models.generate_content(model=model_name, contents=prompt)
+                raw_text = (response.text or "").strip()
+                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.DOTALL).strip()
+                data = json.loads(cleaned)
+                if data.get("narration"):
+                    title = str(data.get("yt_title", f"{comic['title']} #Shorts"))[:95]
+                    if "#shorts" not in title.lower():
+                        title = f"{title} #Shorts"[:100]
+                    return {
+                        "title": title,
+                        "description": str(data.get("yt_description", "Public domain comic recap #Shorts")),
+                        "tags": [str(t) for t in data.get("tags", ["shorts", "comics"])][:10],
+                        "narration": str(data["narration"]).strip(),
+                    }
+            except Exception as exc:
+                print(f"Model {model_name} attempt {attempt + 1} failed: {exc}", flush=True)
+                time.sleep(3 * (attempt + 1))
 
-
+    # Last-resort fallback so a 503 outage does not fail the entire workflow
+    fallback_title = f"{comic['title'][:80]} #Shorts"
+    fallback_narration = (
+        f"Inside {comic['title']}, danger strikes when nobody expects it. "
+        "A hidden threat awakens, forcing a desperate stand against impossible odds. "
+        "Every turn of the page raises the stakes higher than before. "
+        "Will they survive what comes next, or fall right into the trap?"
+    )
+    print("All Gemini models temporarily unavailable; using fallback narration script.", flush=True)
+    return {
+        "title": fallback_title[:100],
+        "description": f"Classic comic motion recap of {comic['title']} #Shorts #Comics",
+        "tags": ["shorts", "comics", "goldenagecomics", "motioncomic"],
+        "narration": fallback_narration,
+    }
 def format_srt_time(seconds: float) -> str:
     seconds = max(seconds, 0.0)
     hrs = int(seconds // 3600)

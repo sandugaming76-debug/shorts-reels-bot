@@ -48,6 +48,7 @@ def generate_story_plan(api_key: str) -> dict:
 
     for model_name in ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash"):
         try:
+            print(f"Trying Gemini model: {model_name}...", flush=True)
             response = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
@@ -64,10 +65,10 @@ def generate_story_plan(api_key: str) -> dict:
                     "description": str(data.get("description", "Auto-generated story #Shorts")),
                     "tags": [str(t) for t in data.get("tags", ["shorts", "story"])][:10],
                     "narration": str(data["narration"]).strip(),
-                    "image_prompts": [str(p).strip() for p in data["image_prompts"][:5]],
+                    "image_prompts": [str(p).strip() for p in data["image_prompts"][:4]],
                 }
         except Exception as exc:
-            print(f"Model {model_name} attempt failed: {exc}")
+            print(f"Model {model_name} attempt failed: {exc}", flush=True)
 
     raise RuntimeError("Failed to generate valid story JSON from Gemini.")
 
@@ -89,17 +90,19 @@ def download_images(prompts: list[str]) -> list[Path]:
 
         saved = False
         for url in candidates:
+            host = url.split("/")[2]
             try:
-                resp = requests.get(url, headers=headers, timeout=90)
+                print(f"Fetching scene {idx} from {host}...", flush=True)
+                resp = requests.get(url, headers=headers, timeout=25)
                 resp.raise_for_status()
                 if len(resp.content) > 5000:
                     out_file.write_bytes(resp.content)
                     image_paths.append(out_file)
-                    print(f"Downloaded image {idx} from {url.split('/')[2]}: {out_file}")
+                    print(f"Downloaded image {idx} from {host}: {out_file}", flush=True)
                     saved = True
                     break
             except Exception as exc:
-                print(f"Image source {url.split('/')[2]} failed for scene {idx}: {exc}")
+                print(f"Image source {host} failed for scene {idx}: {exc}", flush=True)
 
         if not saved:
             raise RuntimeError(f"Could not download image {idx} from any free source.")
@@ -123,10 +126,11 @@ def get_audio_duration(audio_path: Path) -> float:
 
 
 def render_vertical_video(image_paths: list[Path], audio_path: Path, output_mp4: Path) -> None:
+    print("Rendering vertical video with FFmpeg...", flush=True)
     total_duration = get_audio_duration(audio_path)
     per_clip = total_duration / len(image_paths)
-    fps = 30
-    frames_per_clip = max(int(per_clip * fps), 30)
+    fps = 24
+    frames_per_clip = max(int(per_clip * fps), 24)
 
     clip_files = []
     for idx, img in enumerate(image_paths):
@@ -134,7 +138,7 @@ def render_vertical_video(image_paths: list[Path], audio_path: Path, output_mp4:
         vf = (
             f"scale=1080:1920:force_original_aspect_ratio=increase,"
             f"crop=1080:1920,"
-            f"zoompan=z='min(zoom+0.0008,1.15)':d={frames_per_clip}:s=1080x1920:fps={fps},"
+            f"zoompan=z='min(zoom+0.001,1.15)':d={frames_per_clip}:s=1080x1920:fps={fps},"
             f"format=yuv420p"
         )
         cmd = [
@@ -151,9 +155,9 @@ def render_vertical_video(image_paths: list[Path], audio_path: Path, output_mp4:
             "-c:v",
             "libx264",
             "-preset",
-            "fast",
+            "ultrafast",
             "-crf",
-            "23",
+            "24",
             str(clip_path),
         ]
         subprocess.run(cmd, check=True)
@@ -202,10 +206,11 @@ def render_vertical_video(image_paths: list[Path], audio_path: Path, output_mp4:
         ],
         check=True,
     )
-    print(f"Rendered video: {output_mp4}")
+    print(f"Rendered video: {output_mp4}", flush=True)
 
 
 def upload_to_youtube_short(video_path: Path, story: dict) -> str:
+    print("Uploading Short to YouTube...", flush=True)
     client_id = require_env("YT_CLIENT_ID")
     client_secret = require_env("YT_CLIENT_SECRET")
     refresh_token = require_env("YT_REFRESH_TOKEN")
@@ -242,7 +247,7 @@ def upload_to_youtube_short(video_path: Path, story: dict) -> str:
         _, response = request.next_chunk()
 
     video_id = response["id"]
-    print(f"Uploaded YouTube Short successfully! Video ID: {video_id}")
+    print(f"Uploaded YouTube Short successfully! Video ID: {video_id}", flush=True)
     return video_id
 
 
@@ -253,9 +258,10 @@ def main() -> None:
     require_env("YT_REFRESH_TOKEN")
 
     story = generate_story_plan(gemini_key)
-    print("Generated title:", story["title"])
+    print("Generated title:", story["title"], flush=True)
 
     images = download_images(story["image_prompts"])
+    print("Generating voiceover with edge-tts...", flush=True)
     voice_mp3 = WORK_DIR / "voiceover.mp3"
     subprocess.run(
         [
@@ -269,6 +275,7 @@ def main() -> None:
                 "asyncio.run(run())"
             ),
         ],
+        timeout=60,
         check=True,
     )
 
@@ -279,7 +286,7 @@ def main() -> None:
     ig_user = os.environ.get("IG_USER_ID", "").strip()
     ig_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
     if not ig_user or not ig_token:
-        print("Skipping Instagram Reels upload (IG_USER_ID / IG_ACCESS_TOKEN not configured).")
+        print("Skipping Instagram Reels upload (IG_USER_ID / IG_ACCESS_TOKEN not configured).", flush=True)
 
 
 if __name__ == "__main__":

@@ -3,11 +3,12 @@ name: Auto Post YouTube Shorts Every 6 Hours
 on:
   schedule:
     - cron: '0 */6 * * *' # Runs every 6 hours in UTC
-  workflow_dispatch:       # Allows manual testing from the Actions tab
+  workflow_dispatch: # Allows manual testing from the Actions tab
 
 jobs:
   generate-and-upload:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,6 +22,9 @@ jobs:
         run: |
           pip install --upgrade pip
           pip install requests google-genai edge-tts google-api-python-client google-auth
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
       - name: Verify FFmpeg is available
         run: ffmpeg -version | head -n 1

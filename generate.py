@@ -76,15 +76,36 @@ def generate_story_plan(api_key: str) -> dict:
 
 def download_images(prompts: list[str]) -> list[Path]:
     image_paths = []
+    headers = {"User-Agent": "Mozilla/5.0"}
+
     for idx, p in enumerate(prompts, start=1):
-        encoded = urllib.parse.quote(p)
-        url = f"https://image.pollinations.ai/prompt/{encoded}?width=1080&height=1920&nologo=true"
         out_file = WORK_DIR / f"scene_{idx}.jpg"
-        resp = requests.get(url, timeout=90)
-        resp.raise_for_status()
-        out_file.write_bytes(resp.content)
-        image_paths.append(out_file)
-        print(f"Downloaded image {idx}: {out_file}")
+        encoded = urllib.parse.quote(p)
+        keywords = urllib.parse.quote(",".join(p.replace(",", " ").split()[:3]) or "cinematic,night")
+
+        candidates = [
+            f"https://image.pollinations.ai/prompt/{encoded}?width=1080&height=1920&nologo=true",
+            f"https://loremflickr.com/1080/1920/{keywords}?lock={idx}",
+            f"https://picsum.photos/1080/1920?random={idx}",
+        ]
+
+        saved = False
+        for url in candidates:
+            try:
+                resp = requests.get(url, headers=headers, timeout=90)
+                resp.raise_for_status()
+                if len(resp.content) > 5000:
+                    out_file.write_bytes(resp.content)
+                    image_paths.append(out_file)
+                    print(f"Downloaded image {idx} from {url.split('/')[2]}: {out_file}")
+                    saved = True
+                    break
+            except Exception as exc:
+                print(f"Image source {url.split('/')[2]} failed for scene {idx}: {exc}")
+
+        if not saved:
+            raise RuntimeError(f"Could not download image {idx} from any free source.")
+
     return image_paths
 
 

@@ -48,7 +48,7 @@ def generate_story_plan(api_key: str) -> dict:
     )
 
     # Try current Flash model first, with fallback if needed
-    for model_name in ("gemini-2.5-flash", "gemini-2.0-flash"):
+    for model_name in ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-2.5-flash"):
         try:
             response = client.models.generate_content(
                 model=model_name,

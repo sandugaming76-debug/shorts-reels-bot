@@ -21,10 +21,10 @@ jobs:
       - name: Install Python dependencies
         run: |
           pip install --upgrade pip
-          pip install requests google-genai edge-tts google-api-python-client google-auth
+          pip install requests google-genai edge-tts gTTS google-api-python-client google-auth
 
-      - name: Install FFmpeg and fonts
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Install FFmpeg, fonts, and fallback TTS
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core espeak-ng
 
       - name: Verify FFmpeg is available
         run: ffmpeg -version | head -n 1

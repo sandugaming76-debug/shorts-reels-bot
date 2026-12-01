@@ -108,7 +108,6 @@ def download_images(prompts: list[str]) -> list[Path]:
 
     return image_paths
 
-
 async def create_voiceover(narration: str, out_mp3: Path) -> None:
     communicate = edge_tts.Communicate(text=narration, voice="en-US-AndrewNeural")
     await communicate.save(str(out_mp3))

@@ -4,6 +4,7 @@ import os
 import random
 import re
 import subprocess
+import time
 import urllib.parse
 from pathlib import Path
 
@@ -61,7 +62,8 @@ def fetch_public_domain_comic() -> dict:
         try:
             meta_resp = requests.get(meta_url, headers=headers, timeout=20)
             meta_resp.raise_for_status()
-            files = meta_resp.json().get("files", [])
+            meta = meta_resp.json()
+            files = meta.get("files", [])
 
             page_files = sorted(
                 [
@@ -168,24 +170,76 @@ def get_audio_duration(audio_path: Path) -> float:
     return max(float(res.stdout.strip()), 8.0)
 
 
-async def generate_voice_and_subtitles(narration: str, out_mp3: Path, out_srt: Path) -> None:
-    communicate = edge_tts.Communicate(text=narration, voice="en-US-AndrewNeural")
-    audio_bytes = bytearray()
+def generate_voice_and_subtitles(narration: str, out_mp3: Path, out_srt: Path) -> None:
+    clean_text = re.sub(r"[—–]+", ", ", narration)
+    clean_text = re.sub(r"\s+", " ", clean_text).strip()
+
+    voices = [
+        "en-US-ChristopherNeural",
+        "en-US-GuyNeural",
+        "en-GB-RyanNeural",
+        "en-US-AndrewNeural",
+    ]
     word_timings = []
+    audio_saved = False
 
-    async for chunk in communicate.stream():
-        if chunk["type"] == "audio":
-            audio_bytes.extend(chunk["data"])
-        elif chunk["type"] == "WordBoundary":
-            start_sec = chunk["offset"] / 10_000_000.0
-            dur_sec = chunk["duration"] / 10_000_000.0
-            word_timings.append((start_sec, max(start_sec + dur_sec, start_sec + 0.25), chunk["text"]))
+    async def _try_edge(voice_name: str):
+        timings = []
+        buf = bytearray()
+        comm = edge_tts.Communicate(text=clean_text, voice=voice_name)
+        async for chunk in comm.stream():
+            if chunk["type"] == "audio":
+                buf.extend(chunk["data"])
+            elif chunk["type"] == "WordBoundary":
+                start_s = chunk["offset"] / 10_000_000.0
+                dur_s = chunk["duration"] / 10_000_000.0
+                timings.append((start_s, max(start_s + dur_s, start_s + 0.25), chunk["text"]))
+        if len(buf) > 1000:
+            out_mp3.write_bytes(bytes(buf))
+            return timings
+        raise RuntimeError("Empty audio buffer from edge-tts")
 
-    out_mp3.write_bytes(bytes(audio_bytes))
+    for voice in voices:
+        for attempt in range(2):
+            try:
+                print(f"Trying edge-tts voice {voice} (attempt {attempt + 1})...", flush=True)
+                word_timings = asyncio.run(_try_edge(voice))
+                audio_saved = True
+                print(f"Voiceover generated via edge-tts ({voice}).", flush=True)
+                break
+            except Exception as exc:
+                print(f"edge-tts {voice} attempt {attempt + 1} failed: {exc}", flush=True)
+                time.sleep(2)
+        if audio_saved:
+            break
+
+    if not audio_saved:
+        try:
+            print("Falling back to gTTS for voiceover...", flush=True)
+            from gtts import gTTS
+
+            gTTS(text=clean_text, lang="en", slow=False).save(str(out_mp3))
+            if out_mp3.exists() and out_mp3.stat().st_size > 1000:
+                audio_saved = True
+                print("Voiceover generated via gTTS.", flush=True)
+        except Exception as exc:
+            print(f"gTTS fallback failed: {exc}", flush=True)
+
+    if not audio_saved:
+        wav_tmp = WORK_DIR / "tts_fallback.wav"
+        subprocess.run(
+            ["espeak-ng", "-v", "en-us", "-s", "165", "-w", str(wav_tmp), clean_text],
+            check=True,
+        )
+        subprocess.run(
+            ["ffmpeg", "-y", "-i", str(wav_tmp), "-c:a", "libmp3lame", "-q:a", "4", str(out_mp3)],
+            check=True,
+        )
+        audio_saved = True
+        print("Voiceover generated via espeak-ng fallback.", flush=True)
+
     duration = get_audio_duration(out_mp3)
-
-    # Fallback to proportional word timing if WordBoundary events were sparse
-    words = narration.split()
+    words = clean_text.split()
     if len(word_timings) < max(len(words) // 2, 1) and words:
         step = duration / len(words)
         word_timings = [(i * step, (i + 1) * step, w) for i, w in enumerate(words)]
@@ -216,7 +270,6 @@ def render_motion_comic(image_paths: list[Path], audio_path: Path, srt_path: Pat
     fps = 24
     frames = max(int(clip_dur * fps), 24)
 
-    # Varied camera pan, zoom, and subtle 3D perspective tilt per panel
     motion_presets = [
         (
             "z='1.05+0.15*on/240':x='(iw-iw/zoom)*0.25':y='(ih-ih/zoom)*(on/240)'",
@@ -271,7 +324,6 @@ def render_motion_comic(image_paths: list[Path], audio_path: Path, srt_path: Pat
         )
         clip_files.append(clip_path)
 
-    # Chain clips with smooth crossfade transitions
     inputs = []
     for c in clip_files:
         inputs.extend(["-i", str(c)])
@@ -384,7 +436,7 @@ def main() -> None:
 
     voice_mp3 = WORK_DIR / "voiceover.mp3"
     subs_srt = WORK_DIR / "captions.srt"
-    asyncio.run(generate_voice_and_subtitles(story["narration"], voice_mp3, subs_srt))
+    generate_voice_and_subtitles(story["narration"], voice_mp3, subs_srt)
 
     final_mp4 = WORK_DIR / "short.mp4"
     render_motion_comic(pages, voice_mp3, subs_srt, final_mp4)

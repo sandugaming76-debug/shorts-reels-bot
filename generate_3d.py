@@ -63,7 +63,11 @@ def fetch_comic_assets() -> tuple[dict, list[Path]]:
             if not identifier:
                 continue
             try:
-                meta = requests.get(f"https://archive.org/metadata/{identifier}", headers=headers, timeout=20).json()
+                meta = requests.get(
+                    f"https://archive.org/metadata/{identifier}",
+                    headers=headers,
+                    timeout=20,
+                ).json()
                 files = meta.get("files", [])
 
                 archives = [
@@ -117,14 +121,13 @@ def _parse_story_json(raw: str, comic: dict) -> dict | None:
         title = f"{title} #Shorts"[:100]
     return {
         "title": title,
-        "description": str(data.get("description", "3D animated comic story #Shorts")),
+        "description": str(data.get("description", "3D animated comic story short #Shorts #3DAnimation")),
         "tags": [str(t) for t in data.get("tags", ["shorts", "3danimation", "comics"])][:10],
         "narration": str(data["narration"]).strip(),
     }
 
 
-def generate_script(api_key: str, comic: dict) -> dict:
-    client = genai.Client(api_key=api_key)
+def generate_script(gemini_key: str, comic: dict) -> dict:
     prompt = (
         f"Write a punchy 24-30 second YouTube Short narration with lively dialogue beats based on this comic:\n"
         f"Title: {comic['title']} ({comic['year']})\n"
@@ -140,48 +143,51 @@ def generate_script(api_key: str, comic: dict) -> dict:
         "}"
     )
 
-    models_to_try = (
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-4-hydrogen",
-    )
-
-    for model_name in models_to_try:
-        for attempt in range(2):
-            try:
-                res = client.models.generate_content(model=model_name, contents=prompt)
-                parsed = _parse_story_json(res.text or "", comic)
-                if parsed:
-                    print(f"Script generated via {model_name}.", flush=True)
-                    return parsed
-            except Exception as exc:
-                print(f"Gemini {model_name} attempt {attempt + 1} error: {exc}", flush=True)
-                time.sleep(2 * (attempt + 1))
-
-    # Optional free Groq API fallback if GROQ_API_KEY secret is set
+    # 1. Try Groq first if GROQ_API_KEY is configured
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
     if groq_key:
-        try:
-            g_resp = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-                json={
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.8,
-                },
-                timeout=30,
-            )
-            g_resp.raise_for_status()
-            content = g_resp.json()["choices"][0]["message"]["content"]
-            parsed = _parse_story_json(content, comic)
-            if parsed:
-                print("Script generated via Groq fallback.", flush=True)
-                return parsed
-        except Exception as exc:
-            print(f"Groq fallback error: {exc}", flush=True)
+        for groq_model in ("openai/gpt-oss-120b", "qwen/qwen3.6-27b", "llama-3.3-70b-versatile"):
+            try:
+                print(f"Generating script with Groq ({groq_model})...", flush=True)
+                g_resp = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {groq_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": groq_model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.8,
+                    },
+                    timeout=30,
+                )
+                g_resp.raise_for_status()
+                content = g_resp.json()["choices"][0]["message"]["content"]
+                parsed = _parse_story_json(content, comic)
+                if parsed:
+                    print(f"Script generated via Groq ({groq_model}).", flush=True)
+                    return parsed
+            except Exception as exc:
+                print(f"Groq model {groq_model} failed: {exc}", flush=True)
 
+    # 2. Try Gemini models as fallback
+    if gemini_key:
+        client = genai.Client(api_key=gemini_key)
+        for model_name in ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"):
+            for attempt in range(2):
+                try:
+                    print(f"Generating script with Gemini ({model_name}, attempt {attempt + 1})...", flush=True)
+                    res = client.models.generate_content(model=model_name, contents=prompt)
+                    parsed = _parse_story_json(res.text or "", comic)
+                    if parsed:
+                        print(f"Script generated via Gemini ({model_name}).", flush=True)
+                        return parsed
+                except Exception as exc:
+                    print(f"Gemini {model_name} attempt {attempt + 1} error: {exc}", flush=True)
+                    time.sleep(2 * (attempt + 1))
+
+    # 3. Deterministic fallback so the pipeline never stalls
     return {
         "title": f"{comic['title'][:75]} 3D #Shorts"[:100],
         "description": "3D animated comic story short #Shorts #3DAnimation",
@@ -257,6 +263,7 @@ def generate_voice_and_srt(narration: str, out_mp3: Path, out_srt: Path) -> None
     if not saved:
         try:
             from gtts import gTTS
+
             gTTS(text=clean_text, lang="en", slow=False).save(str(out_mp3))
             saved = out_mp3.exists() and out_mp3.stat().st_size > 1000
         except Exception as exc:
@@ -346,142 +353,4 @@ rim.data.color = (0.35, 0.65, 1.0)
 # Place 3D comic diorama cards in depth
 panel_files = {json.dumps(p_str)}
 positions = [(-1.8, 1.5, 0.2), (0.0, 0.0, 0.5), (1.8, 1.6, 0.1)]
-rotations = [(0.0, 0.0, 0.25), (0.0, 0.0, 0.0), (0.0, 0.0, -0.25)]
-
-for idx, img_path in enumerate(panel_files):
-    bpy.ops.mesh.primitive_plane_add(size=3.2, location=positions[idx % len(positions)])
-    card = bpy.context.active_object
-    card.scale = (1.0, 1.35, 1.0)
-    card.rotation_euler = rotations[idx % len(rotations)]
-
-    mat = bpy.data.materials.new(f"PanelMat_{{idx}}")
-    if not mat.use_nodes:
-        mat.use_nodes = True
-    nt = mat.node_tree
-    m_bsdf = nt.nodes.get("Principled BSDF")
-    tex_img = nt.nodes.new("ShaderNodeTexImage")
-    tex_img.image = bpy.data.images.load(img_path)
-    nt.links.new(tex_img.outputs["Color"], m_bsdf.inputs["Base Color"])
-    m_bsdf.inputs["Roughness"].default_value = 0.45
-    card.data.materials.append(mat)
-
-# Animated 3D camera sweeping through the diorama
-bpy.ops.object.camera_add(location=(0.0, -6.5, 0.4))
-cam = bpy.context.active_object
-scene.camera = cam
-
-for f in range(1, {total_frames} + 1, 4):
-    t = (f - 1) / max({total_frames} - 1, 1)
-    cam.location.x = math.sin(t * math.pi * 1.5) * 1.6
-    cam.location.y = -6.8 + t * 2.2
-    cam.location.z = 0.2 + math.sin(t * math.pi) * 0.6
-    cam.rotation_euler = (math.radians(86), 0.0, -cam.location.x * 0.12)
-    cam.keyframe_insert(data_path="location", frame=f)
-    cam.keyframe_insert(data_path="rotation_euler", frame=f)
-
-# Render PNG sequence (compatible across Blender 4.x and 5.x)
-scene.render.image_settings.file_format = 'PNG'
-scene.render.filepath = "{str(frames_dir)}/frame_"
-bpy.ops.render.render(animation=True)
-""",
-        encoding="utf-8",
-    )
-
-    print("Rendering 3D frames in Blender...", flush=True)
-    subprocess.run(["blender", "--background", "--python", str(blender_script)], check=True)
-
-    png_frames = sorted(frames_dir.glob("frame_*.png"))
-    if not png_frames:
-        raise RuntimeError("Blender did not render any PNG frames.")
-
-    escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:")
-    style = (
-        "FontName=DejaVu Sans,FontSize=18,Bold=1,"
-        "PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BackColour=&H99000000,"
-        "BorderStyle=3,Outline=2,Shadow=1,Alignment=2,MarginV=135"
-    )
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-framerate",
-            str(fps),
-            "-i",
-            str(frames_dir / "frame_%04d.png"),
-            "-i",
-            str(audio_path),
-            "-vf",
-            f"subtitles='{escaped_srt}':force_style='{style}',format=yuv420p",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "23",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-shortest",
-            str(final_mp4),
-        ],
-        check=True,
-    )
-    print(f"Final 3D video with captions ready: {final_mp4}", flush=True)
-
-
-def upload_to_youtube_short(video_path: Path, story: dict) -> str:
-    creds = Credentials(
-        token=None,
-        refresh_token=require_env("YT_REFRESH_TOKEN"),
-        token_uri="https://oauth2.googleapis.com/token",
-        client_id=require_env("YT_CLIENT_ID"),
-        client_secret=require_env("YT_CLIENT_SECRET"),
-        scopes=YT_SCOPES,
-    )
-    creds.refresh(Request())
-    youtube = googleapiclient.discovery.build("youtube", "v3", credentials=creds)
-
-    body = {
-        "snippet": {
-            "title": story["title"],
-            "description": story["description"],
-            "tags": story["tags"],
-            "categoryId": "24",
-        },
-        "status": {
-            "privacyStatus": "public",
-            "selfDeclaredMadeForKids": False,
-        },
-    }
-    media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True)
-    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    resp = None
-    while resp is None:
-        _, resp = req.next_chunk()
-
-    vid = resp["id"]
-    print(f"Uploaded 3D YouTube Short: https://youtube.com/shorts/{vid}", flush=True)
-    return vid
-
-
-def main() -> None:
-    gemini_key = require_env("GEMINI_API_KEY")
-    require_env("YT_CLIENT_ID")
-    require_env("YT_CLIENT_SECRET")
-    require_env("YT_REFRESH_TOKEN")
-
-    comic, pages = fetch_comic_assets()
-    story = generate_script(gemini_key, comic)
-
-    voice_mp3 = WORK_DIR / "voiceover.mp3"
-    subs_srt = WORK_DIR / "captions.srt"
-    generate_voice_and_srt(story["narration"], voice_mp3, subs_srt)
-
-    final_mp4 = WORK_DIR / "short_3d.mp4"
-    render_3d_blender_video(pages, voice_mp3, subs_srt, final_mp4)
-    upload_to_youtube_short(final_mp4, story)
-
-
-if __name__ == "__main__":
-    main()
+rotations = [(0.0, 0.0, 0.25), (0

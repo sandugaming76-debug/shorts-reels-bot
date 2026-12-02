@@ -9,6 +9,8 @@ jobs:
     steps:
       - name: Checkout 3D branch
         uses: actions/checkout@v4
+        with:
+          ref: feat/3d-animated-shorts
 
       - name: Set up Python
         uses: actions/setup-python@v5

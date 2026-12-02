@@ -107,6 +107,22 @@ def fetch_comic_assets() -> tuple[dict, list[Path]]:
     raise RuntimeError("Could not retrieve comic assets for 3D scene.")
 
 
+def _parse_story_json(raw: str, comic: dict) -> dict | None:
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL).strip()
+    data = json.loads(cleaned)
+    if not data.get("narration"):
+        return None
+    title = str(data.get("title", f"{comic['title']} 3D #Shorts"))[:95]
+    if "#shorts" not in title.lower():
+        title = f"{title} #Shorts"[:100]
+    return {
+        "title": title,
+        "description": str(data.get("description", "3D animated comic story #Shorts")),
+        "tags": [str(t) for t in data.get("tags", ["shorts", "3danimation", "comics"])][:10],
+        "narration": str(data["narration"]).strip(),
+    }
+
+
 def generate_script(api_key: str, comic: dict) -> dict:
     client = genai.Client(api_key=api_key)
     prompt = (
@@ -124,26 +140,47 @@ def generate_script(api_key: str, comic: dict) -> dict:
         "}"
     )
 
-    for model_name in ("gemini-3.8-flash", "gemini-3.5-flash", "gemini-flash-latest"):
+    models_to_try = (
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+    )
+
+    for model_name in models_to_try:
         for attempt in range(2):
             try:
                 res = client.models.generate_content(model=model_name, contents=prompt)
-                raw = (res.text or "").strip()
-                cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.DOTALL).strip()
-                data = json.loads(cleaned)
-                if data.get("narration"):
-                    title = str(data.get("title", f"{comic['title']} 3D #Shorts"))[:95]
-                    if "#shorts" not in title.lower():
-                        title = f"{title} #Shorts"[:100]
-                    return {
-                        "title": title,
-                        "description": str(data.get("description", "3D animated comic story #Shorts")),
-                        "tags": [str(t) for t in data.get("tags", ["shorts", "3danimation", "comics"])][:10],
-                        "narration": str(data["narration"]).strip(),
-                    }
+                parsed = _parse_story_json(res.text or "", comic)
+                if parsed:
+                    print(f"Script generated via {model_name}.", flush=True)
+                    return parsed
             except Exception as exc:
                 print(f"Gemini {model_name} attempt {attempt + 1} error: {exc}", flush=True)
                 time.sleep(2 * (attempt + 1))
+
+    # Optional free Groq API fallback if GROQ_API_KEY secret is set
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if groq_key:
+        try:
+            g_resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                json={
+                    "model": "llama-3.3-70b-versatile",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.8,
+                },
+                timeout=30,
+            )
+            g_resp.raise_for_status()
+            content = g_resp.json()["choices"][0]["message"]["content"]
+            parsed = _parse_story_json(content, comic)
+            if parsed:
+                print("Script generated via Groq fallback.", flush=True)
+                return parsed
+        except Exception as exc:
+            print(f"Groq fallback error: {exc}", flush=True)
 
     return {
         "title": f"{comic['title'][:75]} 3D #Shorts"[:100],
@@ -253,7 +290,8 @@ def render_3d_blender_video(panel_paths: list[Path], audio_path: Path, srt_path:
     duration = get_audio_duration(audio_path)
     fps = 24
     total_frames = max(int(math.ceil(duration * fps)), 192)
-    raw_3d_mp4 = (WORK_DIR / "blender_3d_raw.mp4").resolve()
+    frames_dir = (WORK_DIR / "frames").resolve()
+    frames_dir.mkdir(exist_ok=True)
     p_str = [str(p.resolve()) for p in panel_paths[:3]]
 
     blender_script = WORK_DIR / "scene_3d.py"
@@ -266,7 +304,7 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
 scene.render.engine = 'CYCLES'
 scene.cycles.device = 'CPU'
-scene.cycles.samples = 16
+scene.cycles.samples = 12
 scene.render.resolution_x = 1080
 scene.render.resolution_y = 1920
 scene.render.fps = {fps}
@@ -276,7 +314,8 @@ scene.frame_end = {total_frames}
 # World lighting
 world = bpy.data.worlds.new("World3D")
 scene.world = world
-world.use_nodes = True
+if not world.use_nodes:
+    world.use_nodes = True
 bg = world.node_tree.nodes.get("Background")
 if bg:
     bg.inputs[0].default_value = (0.04, 0.06, 0.12, 1.0)
@@ -286,7 +325,8 @@ if bg:
 bpy.ops.mesh.primitive_plane_add(size=30, location=(0, 0, -2.2))
 floor = bpy.context.active_object
 floor_mat = bpy.data.materials.new("StageMat")
-floor_mat.use_nodes = True
+if not floor_mat.use_nodes:
+    floor_mat.use_nodes = True
 bsdf = floor_mat.node_tree.nodes.get("Principled BSDF")
 bsdf.inputs["Base Color"].default_value = (0.08, 0.09, 0.14, 1.0)
 bsdf.inputs["Roughness"].default_value = 0.25
@@ -315,7 +355,8 @@ for idx, img_path in enumerate(panel_files):
     card.rotation_euler = rotations[idx % len(rotations)]
 
     mat = bpy.data.materials.new(f"PanelMat_{{idx}}")
-    mat.use_nodes = True
+    if not mat.use_nodes:
+        mat.use_nodes = True
     nt = mat.node_tree
     m_bsdf = nt.nodes.get("Principled BSDF")
     tex_img = nt.nodes.new("ShaderNodeTexImage")
@@ -338,24 +379,20 @@ for f in range(1, {total_frames} + 1, 4):
     cam.keyframe_insert(data_path="location", frame=f)
     cam.keyframe_insert(data_path="rotation_euler", frame=f)
 
-scene.render.filepath = "{str(raw_3d_mp4.with_suffix(''))}_"
-scene.render.image_settings.file_format = 'FFMPEG'
-scene.render.ffmpeg.format = 'MPEG4'
-scene.render.ffmpeg.codec = 'H264'
-scene.render.ffmpeg.constant_rate_factor = 'MEDIUM'
-scene.render.ffmpeg.ffmpeg_preset = 'REALTIME'
+# Render PNG sequence (compatible across Blender 4.x and 5.x)
+scene.render.image_settings.file_format = 'PNG'
+scene.render.filepath = "{str(frames_dir)}/frame_"
 bpy.ops.render.render(animation=True)
 """,
         encoding="utf-8",
     )
 
-    print("Rendering 3D scene in Blender...", flush=True)
+    print("Rendering 3D frames in Blender...", flush=True)
     subprocess.run(["blender", "--background", "--python", str(blender_script)], check=True)
 
-    rendered_candidates = sorted(WORK_DIR.glob("blender_3d_raw_*.mp4"))
-    if not rendered_candidates:
-        raise RuntimeError("Blender did not produce an output video.")
-    blender_video = rendered_candidates[0]
+    png_frames = sorted(frames_dir.glob("frame_*.png"))
+    if not png_frames:
+        raise RuntimeError("Blender did not render any PNG frames.")
 
     escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:")
     style = (
@@ -367,8 +404,10 @@ bpy.ops.render.render(animation=True)
         [
             "ffmpeg",
             "-y",
+            "-framerate",
+            str(fps),
             "-i",
-            str(blender_video),
+            str(frames_dir / "frame_%04d.png"),
             "-i",
             str(audio_path),
             "-vf",

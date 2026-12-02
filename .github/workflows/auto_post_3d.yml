@@ -1,0 +1,34 @@
+name: Auto Post 3D Animated Shorts (Experimental)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  generate-3d-short:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout 3D branch
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install requests google-genai edge-tts gTTS google-api-python-client google-auth
+
+      - name: Install Blender, FFmpeg, fonts, and fallback TTS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender ffmpeg fonts-dejavu-core espeak-ng
+
+      - name: Generate and upload 3D Short
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: python generate_3d.py

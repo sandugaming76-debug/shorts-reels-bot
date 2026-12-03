@@ -288,4 +288,297 @@ def generate_telugu_voice_and_srt(narration: str, out_mp3: Path, out_srt: Path) 
     out_srt.write_text("\n".join(lines), encoding="utf-8")
 
 
-def render_fast
+def render_fast_3d_snake_video(
+    expression_beats: list[str],
+    crops: dict[str, Path],
+    audio_path: Path,
+    srt_path: Path,
+    final_mp4: Path,
+) -> None:
+    duration = min(get_audio_duration(audio_path), 18.0)
+    fps = 20
+    total_frames = max(int(math.ceil(duration * fps)), 120)
+    frames_dir = (WORK_DIR / "frames_fast_3d").resolve()
+    frames_dir.mkdir(exist_ok=True)
+
+    ordered_paths = [str(crops[b]) for b in expression_beats if b in crops]
+    if not ordered_paths and crops:
+        ordered_paths = [str(p) for p in crops.values()]
+
+    blender_code = """
+import math
+import bpy
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.render.engine = 'CYCLES'
+scene.cycles.device = 'CPU'
+scene.cycles.samples = 6
+scene.cycles.use_denoising = False
+scene.render.resolution_x = 720
+scene.render.resolution_y = 1280
+scene.render.fps = __FPS__
+scene.frame_start = 1
+scene.frame_end = __TOTAL_FRAMES__
+
+world = bpy.data.worlds.new("DarkForestWorld")
+scene.world = world
+if not world.use_nodes:
+    world.use_nodes = True
+bg = world.node_tree.nodes.get("Background")
+if bg:
+    bg.inputs[0].default_value = (0.03, 0.07, 0.04, 1.0)
+    bg.inputs[1].default_value = 0.9
+
+def make_mat(name, rgba, rough=0.32):
+    mat = bpy.data.materials.new(name)
+    if not mat.use_nodes:
+        mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = rgba
+    bsdf.inputs["Roughness"].default_value = rough
+    return mat
+
+# Forest floor
+bpy.ops.mesh.primitive_plane_add(size=30, location=(0, 0, -1.6))
+ground = bpy.context.active_object
+ground.data.materials.append(make_mat("ForestMoss", (0.07, 0.16, 0.05, 1.0), rough=0.85))
+
+# 3D spline-coiled snake body
+curve_data = bpy.data.curves.new("SnakeSpineCurve", type='CURVE')
+curve_data.dimensions = '3D'
+curve_data.resolution_u = 20
+curve_data.bevel_depth = 0.34
+curve_data.bevel_resolution = 6
+
+spline = curve_data.splines.new('BEZIER')
+pts = [
+    (-1.1, 0.8, -1.25),
+    (-0.4, 0.1, -0.95),
+    (0.6, 0.5, -1.10),
+    (0.2, -0.4, -0.55),
+    (-0.2, -0.8, 0.15),
+    (0.0, -1.05, 0.85),
+]
+spline.bezier_points.add(len(pts) - 1)
+for i, p in enumerate(pts):
+    bp = spline.bezier_points[i]
+    bp.co = p
+    bp.handle_left_type = 'AUTO'
+    bp.handle_right_type = 'AUTO'
+    bp.radius = 0.25 + 0.85 * (i / max(len(pts) - 1, 1))
+
+snake_body = bpy.data.objects.new("SnakeBody3D", curve_data)
+scene.collection.objects.link(snake_body)
+snake_body.data.materials.append(make_mat("SnakeScaleGreen", (0.14, 0.62, 0.14, 1.0), rough=0.28))
+
+# Sculpted 3D snake head + eyes
+head_parent = bpy.data.objects.new("SnakeHeadRoot", None)
+head_parent.location = (0.0, -1.05, 1.05)
+scene.collection.objects.link(head_parent)
+
+bpy.ops.mesh.primitive_uv_sphere_add(segments=18, ring_count=12, radius=0.52, location=(0.0, 0.0, 0.0))
+cranium = bpy.context.active_object
+cranium.scale = (1.12, 1.25, 0.82)
+cranium.parent = head_parent
+cranium.data.materials.append(make_mat("SnakeHeadGreen", (0.16, 0.68, 0.15, 1.0), rough=0.25))
+
+bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=10, radius=0.38, location=(0.0, -0.35, -0.06))
+snout = bpy.context.active_object
+snout.scale = (1.05, 1.2, 0.72)
+snout.parent = head_parent
+snout.data.materials.append(make_mat("SnakeSnoutGreen", (0.22, 0.76, 0.18, 1.0), rough=0.25))
+
+for side in (-0.30, 0.30):
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=8, radius=0.14, location=(side, -0.24, 0.22))
+    eye = bpy.context.active_object
+    eye.parent = head_parent
+    eye.data.materials.append(make_mat(f"SnakeEye_{side}", (0.95, 0.82, 0.12, 1.0), rough=0.08))
+
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=10, ring_count=8, radius=0.065, location=(side * 1.08, -0.35, 0.22))
+    pupil = bpy.context.active_object
+    pupil.parent = head_parent
+    pupil.data.materials.append(make_mat(f"SnakePupil_{side}", (0.02, 0.02, 0.02, 1.0), rough=0.05))
+
+# Expression panels in 3D space
+expr_files = __EXPR_FILES__
+expr_planes = []
+if expr_files:
+    for idx, img_path in enumerate(expr_files):
+        bpy.ops.mesh.primitive_plane_add(size=1.8, location=(0.0, 1.35, 0.95))
+        pl = bpy.context.active_object
+        pl.rotation_euler = (math.radians(90), 0.0, 0.0)
+        pl.hide_render = (idx != 0)
+        pl.hide_viewport = (idx != 0)
+
+        mat = bpy.data.materials.new(f"ExprMat_{idx}")
+        if not mat.use_nodes:
+            mat.use_nodes = True
+        nt = mat.node_tree
+        bsdf = nt.nodes.get("Principled BSDF")
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images.load(img_path)
+        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        bsdf.inputs["Roughness"].default_value = 0.5
+        pl.data.materials.append(mat)
+        expr_planes.append(pl)
+
+# Lighting
+bpy.ops.object.light_add(type='SUN', location=(3.5, -3.5, 6.0))
+sun = bpy.context.active_object
+sun.data.energy = 3.0
+
+bpy.ops.object.light_add(type='POINT', location=(-2.5, -1.8, 2.0))
+rim = bpy.context.active_object
+rim.data.energy = 260
+rim.data.color = (0.35, 0.95, 0.55)
+
+# Camera
+bpy.ops.object.camera_add(location=(0.0, -4.4, 0.95))
+cam = bpy.context.active_object
+scene.camera = cam
+
+num_expr = len(expr_planes)
+for f in range(1, __TOTAL_FRAMES__ + 1, 3):
+    t = (f - 1) / max(__TOTAL_FRAMES__ - 1, 1)
+
+    head_parent.location.x = math.sin(t * math.pi * 4.0) * 0.28
+    head_parent.location.z = 1.05 + abs(math.sin(t * math.pi * 5.0)) * 0.18
+    head_parent.rotation_euler = (
+        math.radians(8 + math.sin(t * math.pi * 6.0) * 12),
+        math.cos(t * math.pi * 3.0) * 0.14,
+        math.sin(t * math.pi * 3.0) * 0.35,
+    )
+    head_parent.keyframe_insert(data_path="location", frame=f)
+    head_parent.keyframe_insert(data_path="rotation_euler", frame=f)
+
+    hook_zoom = max(0.0, 1.0 - (t / 0.22))
+    cam.location.x = math.sin(t * math.pi * 2.5) * 0.65
+    cam.location.y = -4.6 + hook_zoom * 1.15 + math.sin(t * math.pi) * 0.45
+    cam.location.z = 0.95 + math.cos(t * math.pi * 2.0) * 0.18
+    cam.rotation_euler = (math.radians(84), 0.0, -cam.location.x * 0.14)
+    cam.keyframe_insert(data_path="location", frame=f)
+    cam.keyframe_insert(data_path="rotation_euler", frame=f)
+
+    if num_expr > 0:
+        active_idx = min(int(t * num_expr), num_expr - 1)
+        for p_idx, pl in enumerate(expr_planes):
+            hidden = (p_idx != active_idx)
+            pl.hide_render = hidden
+            pl.hide_viewport = hidden
+            pl.keyframe_insert(data_path="hide_render", frame=f)
+            pl.keyframe_insert(data_path="hide_viewport", frame=f)
+
+scene.render.image_settings.file_format = 'PNG'
+scene.render.filepath = "__FRAMES_DIR__/frame_"
+bpy.ops.render.render(animation=True)
+"""
+    blender_code = (
+        blender_code.replace("__FPS__", str(fps))
+        .replace("__TOTAL_FRAMES__", str(total_frames))
+        .replace("__EXPR_FILES__", json.dumps(ordered_paths))
+        .replace("__FRAMES_DIR__", str(frames_dir))
+    )
+
+    blender_script = WORK_DIR / "scene_3d_telugu_fast.py"
+    blender_script.write_text(blender_code, encoding="utf-8")
+
+    print(f"Rendering {total_frames} fast 3D frames at 720x1280 (6 samples)...", flush=True)
+    subprocess.run(["blender", "--background", "--python", str(blender_script)], check=True)
+
+    png_frames = sorted(frames_dir.glob("frame_*.png"))
+    if not png_frames:
+        raise RuntimeError("Blender did not render any frames.")
+
+    escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:")
+    style = (
+        "FontName=Noto Sans Telugu,FontSize=18,Bold=1,"
+        "PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,BackColour=&H99000000,"
+        "BorderStyle=3,Outline=2,Shadow=1,Alignment=2,MarginV=120"
+    )
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-framerate",
+            str(fps),
+            "-i",
+            str(frames_dir / "frame_%04d.png"),
+            "-i",
+            str(audio_path),
+            "-vf",
+            f"subtitles='{escaped_srt}':force_style='{style}',scale=1080:1920,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            str(final_mp4),
+        ],
+        check=True,
+    )
+    print(f"Final Telugu 3D dark comedy Short ready: {final_mp4}", flush=True)
+
+
+def upload_to_youtube_short(video_path: Path, story: dict) -> str:
+    creds = Credentials(
+        token=None,
+        refresh_token=require_env("YT_REFRESH_TOKEN"),
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=require_env("YT_CLIENT_ID"),
+        client_secret=require_env("YT_CLIENT_SECRET"),
+        scopes=YT_SCOPES,
+    )
+    creds.refresh(Request())
+    youtube = googleapiclient.discovery.build("youtube", "v3", credentials=creds)
+
+    body = {
+        "snippet": {
+            "title": story["title"],
+            "description": story["description"],
+            "tags": story["tags"],
+            "categoryId": "23",
+        },
+        "status": {
+            "privacyStatus": "public",
+            "selfDeclaredMadeForKids": False,
+        },
+    }
+    media = MediaFileUpload(str(video_path), chunksize=-1, resumable=True)
+    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    resp = None
+    while resp is None:
+        _, resp = req.next_chunk()
+
+    vid = resp["id"]
+    print(f"Uploaded Telugu 3D Dark Comedy Short: https://youtube.com/shorts/{vid}", flush=True)
+    return vid
+
+
+def main() -> None:
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    require_env("YT_CLIENT_ID")
+    require_env("YT_CLIENT_SECRET")
+    require_env("YT_REFRESH_TOKEN")
+
+    crops = prepare_expression_crops()
+    story = generate_telugu_dark_script(gemini_key)
+    print("Generated Telugu title:", story["title"], flush=True)
+
+    voice_mp3 = WORK_DIR / "telugu_voice.mp3"
+    subs_srt = WORK_DIR / "telugu_captions.srt"
+    generate_telugu_voice_and_srt(story["narration"], voice_mp3, subs_srt)
+
+    final_mp4 = WORK_DIR / "telugu_snake_dark_comedy.mp4"
+    render_fast_3d_snake_video(story["expression_beats"], crops, voice_mp3, subs_srt, final_mp4)
+    upload_to_youtube_short(final_mp4, story)
+
+
+if __name__ == "__main__":
+    main()

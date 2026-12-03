@@ -2,6 +2,15 @@ name: Auto Post 3D Animated Shorts (Experimental)
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Step to run: prepare (script + Telugu audio + prompts) or stitch (combine AI clips & upload)'
+        required: true
+        default: 'prepare'
+        type: choice
+        options:
+          - prepare
+          - stitch
 
 jobs:
   generate-3d-short:
@@ -9,6 +18,8 @@ jobs:
     steps:
       - name: Checkout 3D branch
         uses: actions/checkout@v4
+        with:
+          ref: feat/3d-animated-shorts
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -18,18 +29,25 @@ jobs:
       - name: Install Python dependencies
         run: |
           pip install --upgrade pip
-          pip install requests google-genai edge-tts gTTS google-api-python-client google-auth pillow
+          pip install requests google-genai edge-tts gTTS google-api-python-client google-auth
 
-      - name: Install Blender, FFmpeg, fonts, and fallback TTS
+      - name: Install FFmpeg and Telugu fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender ffmpeg fonts-dejavu-core fonts-noto-core espeak-ng
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-noto-core espeak-ng
 
-      - name: Generate and upload 3D Short
+      - name: Run Telugu 3D Comedy Pipeline (${{ inputs.mode || 'prepare' }})
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-        run: python generate_3d.py
+        run: python generate_3d.py "${{ inputs.mode || 'prepare' }}"
+
+      - name: Upload Telugu Comedy Kit Artifact
+        if: ${{ (inputs.mode || 'prepare') == 'prepare' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: telugu-comedy-kit
+          path: telugu_comedy_kit/

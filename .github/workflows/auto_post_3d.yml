@@ -20,12 +20,12 @@ jobs:
       - name: Install Python dependencies
         run: |
           pip install --upgrade pip
-          pip install requests google-genai edge-tts gTTS google-api-python-client google-auth
+          pip install requests google-genai edge-tts gTTS google-api-python-client google-auth pillow
 
       - name: Install Blender, FFmpeg, fonts, and fallback TTS
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender ffmpeg fonts-dejavu-core espeak-ng
+          sudo apt-get install -y blender ffmpeg fonts-dejavu-core fonts-noto-core espeak-ng
 
       - name: Generate and upload 3D Short
         env:

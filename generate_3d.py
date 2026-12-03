@@ -1,5 +1,4 @@
 import asyncio
-import io
 import json
 import math
 import os
@@ -7,8 +6,6 @@ import random
 import re
 import subprocess
 import time
-import urllib.parse
-import zipfile
 from pathlib import Path
 
 import edge_tts
@@ -18,16 +15,33 @@ from google import genai
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.http import MediaFileUpload
+from PIL import Image
 
-WORK_DIR = Path("build_3d_story")
+WORK_DIR = Path("build_3d_snake_dark_comedy")
 WORK_DIR.mkdir(exist_ok=True)
 
+SNAKE_SHEET_PATH = Path("assets/snake_expressions.jpg")
 YT_SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 
-COMIC_QUERIES = [
-    "collection:comics AND mediatype:texts AND (mystery OR horror OR sci-fi OR superhero OR detective)",
-    "collection:comics AND mediatype:texts AND (adventure OR space OR thriller OR fantasy)",
-    "collection:comics AND mediatype:texts",
+# Grid boxes (left, upper, right, lower) in normalized 0..1000 coords for the 2x3 sheet:
+# Top row: HAPPY (CU), CURIOUS (MS), SURPRISED (LA)
+# Bottom row: MISCHIEVOUS (HA), THOUGHTFUL (3/4), DETERMINED (ECU)
+EXPRESSION_BOXES = {
+    "happy": (12, 18, 325, 485),
+    "curious": (340, 18, 660, 485),
+    "surprised": (672, 18, 988, 485),
+    "mischievous": (12, 515, 325, 965),
+    "thoughtful": (340, 515, 660, 965),
+    "determined": (672, 515, 988, 965),
+}
+
+DARK_COMEDY_HOOKS = [
+    "A cheerful snake offers a 'free hug' in the woods—nobody asks why it's wearing a napkin.",
+    "A snake gives confident life advice to a frog right before realizing the frog is on a fishing hook.",
+    "A snake swears it quit biting forever—until a mosquito lands on its nose.",
+    "Two snakes make a pact to stay calm during a forest fire—one remembers it left the stove on.",
+    "A polite snake asks a hiker for directions—while reading a cookbook.",
+    "A snake tries meditation to cure its anger issues—and ends up tying itself in a knot.",
 ]
 
 
@@ -38,118 +52,94 @@ def require_env(name: str) -> str:
     return val
 
 
-def fetch_comic_assets() -> tuple[dict, list[Path]]:
-    headers = {"User-Agent": "Mozilla/5.0"}
+def prepare_expression_crops() -> dict[str, Path]:
+    crops: dict[str, Path] = {}
+    if not SNAKE_SHEET_PATH.exists():
+        print(f"Warning: {SNAKE_SHEET_PATH} not found; falling back to procedural snake colors.", flush=True)
+        return crops
 
-    for query in COMIC_QUERIES:
-        search_url = (
-            "https://archive.org/advancedsearch.php?"
-            f"q={urllib.parse.quote(query)}"
-            "&fl[]=identifier,title,description,year"
-            "&sort[]=downloads+desc"
-            "&rows=50&page=1&output=json"
+    img = Image.open(SNAKE_SHEET_PATH).convert("RGB")
+    w, h = img.size
+
+    for name, (l_n, t_n, r_n, b_n) in EXPRESSION_BOXES.items():
+        box = (
+            int(w * l_n / 1000),
+            int(h * t_n / 1000),
+            int(w * r_n / 1000),
+            int(h * b_n / 1000),
         )
-        try:
-            resp = requests.get(search_url, headers=headers, timeout=25)
-            resp.raise_for_status()
-            docs = resp.json().get("response", {}).get("docs", [])
-            random.shuffle(docs)
-        except Exception as exc:
-            print(f"Search failed for '{query}': {exc}", flush=True)
-            continue
+        out_path = (WORK_DIR / f"expr_{name}.png").resolve()
+        img.crop(box).save(out_path, format="PNG")
+        crops[name] = out_path
 
-        for doc in docs[:20]:
-            identifier = doc.get("identifier")
-            if not identifier:
-                continue
-            try:
-                meta = requests.get(
-                    f"https://archive.org/metadata/{identifier}",
-                    headers=headers,
-                    timeout=20,
-                ).json()
-                files = meta.get("files", [])
-
-                archives = [
-                    f
-                    for f in files
-                    if f.get("name", "").lower().endswith((".cbz", ".zip"))
-                    and int(f.get("size", 0) or 0) < 80_000_000
-                ]
-                if archives:
-                    arc_name = archives[0]["name"]
-                    arc_url = f"https://archive.org/download/{identifier}/{urllib.parse.quote(arc_name)}"
-                    arc_bytes = requests.get(arc_url, headers=headers, timeout=60).content
-                    with zipfile.ZipFile(io.BytesIO(arc_bytes)) as zf:
-                        imgs = sorted(
-                            [
-                                n
-                                for n in zf.namelist()
-                                if n.lower().endswith((".jpg", ".jpeg", ".png"))
-                                and not n.startswith("__MACOSX")
-                            ]
-                        )
-                        if len(imgs) >= 4:
-                            saved = []
-                            for i, name in enumerate(imgs[1:4], start=1):
-                                ext = Path(name).suffix.lower() or ".jpg"
-                                out = (WORK_DIR / f"panel_{i}{ext}").resolve()
-                                out.write_bytes(zf.read(name))
-                                saved.append(out)
-                            return (
-                                {
-                                    "identifier": identifier,
-                                    "title": str(doc.get("title", "3D Comic Chronicle")),
-                                    "year": str(doc.get("year", "Classic")),
-                                    "description": str(doc.get("description", ""))[:400],
-                                },
-                                saved,
-                            )
-            except Exception as exc:
-                print(f"Skipping {identifier}: {exc}", flush=True)
-
-    raise RuntimeError("Could not retrieve comic assets for 3D scene.")
+    print(f"Prepared {len(crops)} snake expression crops.", flush=True)
+    return crops
 
 
-def _parse_story_json(raw: str, comic: dict) -> dict | None:
+def _parse_dark_comedy_json(raw: str) -> dict | None:
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.DOTALL).strip()
     data = json.loads(cleaned)
-    if not data.get("narration"):
+    narration = str(data.get("narration", "")).strip()
+    if not narration:
         return None
-    title = str(data.get("title", f"{comic['title']} 3D #Shorts"))[:95]
+
+    title = str(data.get("title", "Snake Dark Comedy #Shorts")).strip()[:95]
     if "#shorts" not in title.lower():
         title = f"{title} #Shorts"[:100]
+
+    description = str(
+        data.get(
+            "description",
+            "Dark comedy 3D snake short! #Shorts #DarkComedy #3DAnimation #Comedy",
+        )
+    ).strip()
+
+    raw_tags = data.get("tags", ["shorts", "darkcomedy", "3danimation", "snake", "comedy"])
+    tags = [str(t).strip() for t in raw_tags if str(t).strip()][:10]
+
+    beats = data.get("expression_beats")
+    if not isinstance(beats, list) or not beats:
+        beats = ["happy", "curious", "mischievous", "surprised", "determined"]
+    valid_beats = [str(b).lower() for b in beats if str(b).lower() in EXPRESSION_BOXES]
+    if not valid_beats:
+        valid_beats = ["happy", "mischievous", "surprised", "determined"]
+
     return {
         "title": title,
-        "description": str(data.get("description", "3D animated comic story short #Shorts #3DAnimation")),
-        "tags": [str(t) for t in data.get("tags", ["shorts", "3danimation", "comics"])][:10],
-        "narration": str(data["narration"]).strip(),
+        "description": description,
+        "tags": tags,
+        "narration": narration,
+        "expression_beats": valid_beats,
     }
 
 
-def generate_script(gemini_key: str, comic: dict) -> dict:
+def generate_dark_comedy_script(gemini_key: str) -> dict:
+    hook_idea = random.choice(DARK_COMEDY_HOOKS)
     prompt = (
-        f"Write a punchy 24-30 second YouTube Short narration with lively dialogue beats based on this comic:\n"
-        f"Title: {comic['title']} ({comic['year']})\n"
-        f"Details: {comic['description']}\n\n"
-        "Keep it around 60-75 spoken words, energetic and dramatic, with natural spoken lines "
-        "(no stage/speaker prefixes like 'Narrator:').\n"
-        "Return ONLY valid JSON without markdown:\n"
+        "You write ultra-punchy, dark-comedy vertical Shorts featuring a cheeky green 3D forest snake.\n"
+        f"Concept: {hook_idea}\n\n"
+        "Strict pacing rules for maximum retention:\n"
+        "- Total length: VERY SHORT, around 14-18 seconds (~35-45 spoken words max).\n"
+        "- First 1.5 seconds MUST be an immediate, scroll-stopping hook.\n"
+        "- Keep dark comedy ironic, deadpan, and funny—never gruesome or preachy.\n"
+        "- No speaker labels like 'Snake:' or stage directions in the spoken narration.\n"
+        "- Choose 4 to 6 expression beats in order from: happy, curious, surprised, mischievous, thoughtful, determined.\n\n"
+        "Return ONLY valid JSON without markdown fences:\n"
         "{\n"
-        '  "title": "3D Comic Story Title #Shorts",\n'
-        '  "description": "3D animated comic story short #Shorts #3DAnimation #Comics",\n'
-        '  "tags": ["shorts", "3danimation", "comics", "blender3d"],\n'
-        '  "narration": "Spoken story and dialogue text."\n'
+        '  "title": "Short Punchy Title #Shorts",\n'
+        '  "description": "Short funny description #Shorts #DarkComedy #3DAnimation",\n'
+        '  "tags": ["shorts", "darkcomedy", "3danimation", "funny", "snake"],\n'
+        '  "expression_beats": ["happy", "curious", "mischievous", "surprised", "determined"],\n'
+        '  "narration": "Fast 15-second dark comedy hook, setup, and twist punchline."\n'
         "}"
     )
 
-    # 1. Try Groq first if GROQ_API_KEY is configured
     groq_key = os.environ.get("GROQ_API_KEY", "").strip()
     if groq_key:
         for groq_model in ("openai/gpt-oss-120b", "qwen/qwen3.6-27b", "llama-3.3-70b-versatile"):
             try:
-                print(f"Generating script with Groq ({groq_model})...", flush=True)
-                g_resp = requests.post(
+                print(f"Generating dark comedy script with Groq ({groq_model})...", flush=True)
+                resp = requests.post(
                     "https://api.groq.com/openai/v1/chat/completions",
                     headers={
                         "Authorization": f"Bearer {groq_key}",
@@ -158,43 +148,43 @@ def generate_script(gemini_key: str, comic: dict) -> dict:
                     json={
                         "model": groq_model,
                         "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.8,
+                        "temperature": 0.9,
                     },
                     timeout=30,
                 )
-                g_resp.raise_for_status()
-                content = g_resp.json()["choices"][0]["message"]["content"]
-                parsed = _parse_story_json(content, comic)
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                parsed = _parse_dark_comedy_json(content)
                 if parsed:
-                    print(f"Script generated via Groq ({groq_model}).", flush=True)
+                    print(f"Dark comedy script generated via Groq ({groq_model}).", flush=True)
                     return parsed
             except Exception as exc:
                 print(f"Groq model {groq_model} failed: {exc}", flush=True)
 
-    # 2. Try Gemini models as fallback
     if gemini_key:
         client = genai.Client(api_key=gemini_key)
         for model_name in ("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite"):
             for attempt in range(2):
                 try:
-                    print(f"Generating script with Gemini ({model_name}, attempt {attempt + 1})...", flush=True)
+                    print(f"Generating dark comedy script with Gemini ({model_name}, attempt {attempt + 1})...", flush=True)
                     res = client.models.generate_content(model=model_name, contents=prompt)
-                    parsed = _parse_story_json(res.text or "", comic)
+                    parsed = _parse_dark_comedy_json(res.text or "")
                     if parsed:
-                        print(f"Script generated via Gemini ({model_name}).", flush=True)
+                        print(f"Dark comedy script generated via Gemini ({model_name}).", flush=True)
                         return parsed
                 except Exception as exc:
                     print(f"Gemini {model_name} attempt {attempt + 1} error: {exc}", flush=True)
                     time.sleep(2 * (attempt + 1))
 
-    # 3. Deterministic fallback so the pipeline never stalls
     return {
-        "title": f"{comic['title'][:75]} 3D #Shorts"[:100],
-        "description": "3D animated comic story short #Shorts #3DAnimation",
-        "tags": ["shorts", "3danimation", "comics"],
+        "title": "Free Snake Hugs?! 💀🐍 #Shorts",
+        "description": "Dark comedy 3D snake short #Shorts #DarkComedy #3DAnimation",
+        "tags": ["shorts", "darkcomedy", "3danimation", "snake", "comedy"],
+        "expression_beats": ["happy", "mischievous", "curious", "surprised", "determined"],
         "narration": (
-            f"Step inside {comic['title']}. Every shadow hides a secret, and every turn brings a twist. "
-            "Watch out behind you, they know we are here! The adventure has only just begun."
+            "Free hugs from a snake? Don't be suspicious. "
+            "I promised my therapist I'd stop biting people—so now I just squeeze until they lose their Wi-Fi signal. "
+            "Wait... why is that squirrel smiling?"
         ),
     }
 
@@ -222,31 +212,32 @@ def get_audio_duration(audio_path: Path) -> float:
         ],
         text=True,
     ).strip()
-    return max(float(out), 8.0)
+    return max(float(out), 5.0)
 
 
 def generate_voice_and_srt(narration: str, out_mp3: Path, out_srt: Path) -> None:
     clean_text = re.sub(r"[—–]+", ", ", narration)
     clean_text = re.sub(r"\s+", " ", clean_text).strip()
-    voices = ["en-US-ChristopherNeural", "en-US-GuyNeural", "en-GB-RyanNeural", "en-US-AndrewNeural"]
+
+    voices = ["en-US-ChristopherNeural", "en-US-GuyNeural", "en-GB-RyanNeural"]
     timings = []
     saved = False
 
     async def _edge(v_name: str):
         t_list = []
         buf = bytearray()
-        comm = edge_tts.Communicate(text=clean_text, voice=v_name)
+        comm = edge_tts.Communicate(text=clean_text, voice=v_name, rate="+12%")
         async for chunk in comm.stream():
             if chunk["type"] == "audio":
                 buf.extend(chunk["data"])
             elif chunk["type"] == "WordBoundary":
                 st = chunk["offset"] / 10_000_000.0
                 du = chunk["duration"] / 10_000_000.0
-                t_list.append((st, max(st + du, st + 0.25), chunk["text"]))
+                t_list.append((st, max(st + du, st + 0.2), chunk["text"]))
         if len(buf) > 1000:
             out_mp3.write_bytes(bytes(buf))
             return t_list
-        raise RuntimeError("Empty edge-tts output")
+        raise RuntimeError("Empty edge-tts audio")
 
     for v in voices:
         for attempt in range(2):
@@ -271,7 +262,7 @@ def generate_voice_and_srt(narration: str, out_mp3: Path, out_srt: Path) -> None
 
     if not saved:
         wav_p = WORK_DIR / "fallback.wav"
-        subprocess.run(["espeak-ng", "-v", "en-us", "-s", "165", "-w", str(wav_p), clean_text], check=True)
+        subprocess.run(["espeak-ng", "-v", "en-us", "-s", "175", "-w", str(wav_p), clean_text], check=True)
         subprocess.run(["ffmpeg", "-y", "-i", str(wav_p), "-c:a", "libmp3lame", "-q:a", "4", str(out_mp3)], check=True)
 
     duration = get_audio_duration(out_mp3)
@@ -285,7 +276,7 @@ def generate_voice_and_srt(narration: str, out_mp3: Path, out_srt: Path) -> None
     for i in range(0, len(timings), 3):
         grp = timings[i : i + 3]
         t0 = grp[0][0]
-        t1 = min(max(grp[-1][1], t0 + 0.5), duration)
+        t1 = min(max(grp[-1][1], t0 + 0.4), duration)
         txt = " ".join(x[2] for x in grp)
         lines.append(f"{cue}\n{format_srt_time(t0)} --> {format_srt_time(t1)}\n{txt}\n")
         cue += 1
@@ -293,13 +284,22 @@ def generate_voice_and_srt(narration: str, out_mp3: Path, out_srt: Path) -> None
     out_srt.write_text("\n".join(lines), encoding="utf-8")
 
 
-def render_3d_blender_video(panel_paths: list[Path], audio_path: Path, srt_path: Path, final_mp4: Path) -> None:
+def render_3d_snake_video(
+    expression_beats: list[str],
+    crops: dict[str, Path],
+    audio_path: Path,
+    srt_path: Path,
+    final_mp4: Path,
+) -> None:
     duration = get_audio_duration(audio_path)
     fps = 24
-    total_frames = max(int(math.ceil(duration * fps)), 192)
-    frames_dir = (WORK_DIR / "frames").resolve()
+    total_frames = max(int(math.ceil(duration * fps)), 120)
+    frames_dir = (WORK_DIR / "frames_3d_snake").resolve()
     frames_dir.mkdir(exist_ok=True)
-    p_str = [str(p.resolve()) for p in panel_paths[:3]]
+
+    ordered_paths = [str(crops[b]) for b in expression_beats if b in crops]
+    if not ordered_paths and crops:
+        ordered_paths = [str(p) for p in crops.values()]
 
     blender_code = """
 import math
@@ -309,82 +309,178 @@ bpy.ops.wm.read_factory_settings(use_empty=True)
 scene = bpy.context.scene
 scene.render.engine = 'CYCLES'
 scene.cycles.device = 'CPU'
-scene.cycles.samples = 12
+scene.cycles.samples = 10
 scene.render.resolution_x = 1080
 scene.render.resolution_y = 1920
 scene.render.fps = __FPS__
 scene.frame_start = 1
 scene.frame_end = __TOTAL_FRAMES__
 
-# World lighting
-world = bpy.data.worlds.new("World3D")
+# Moody dark-forest sky/world
+world = bpy.data.worlds.new("DarkForestWorld")
 scene.world = world
 if not world.use_nodes:
     world.use_nodes = True
 bg = world.node_tree.nodes.get("Background")
 if bg:
-    bg.inputs[0].default_value = (0.04, 0.06, 0.12, 1.0)
-    bg.inputs[1].default_value = 1.2
+    bg.inputs[0].default_value = (0.03, 0.07, 0.04, 1.0)
+    bg.inputs[1].default_value = 0.85
 
-# 3D Floor stage
-bpy.ops.mesh.primitive_plane_add(size=30, location=(0, 0, -2.2))
-floor = bpy.context.active_object
-floor_mat = bpy.data.materials.new("StageMat")
-if not floor_mat.use_nodes:
-    floor_mat.use_nodes = True
-bsdf = floor_mat.node_tree.nodes.get("Principled BSDF")
-bsdf.inputs["Base Color"].default_value = (0.08, 0.09, 0.14, 1.0)
-bsdf.inputs["Roughness"].default_value = 0.25
-floor.data.materials.append(floor_mat)
-
-# Key & rim lights
-bpy.ops.object.light_add(type='AREA', location=(3.5, -4.5, 4.0))
-key = bpy.context.active_object
-key.data.energy = 450
-key.data.color = (1.0, 0.92, 0.8)
-
-bpy.ops.object.light_add(type='POINT', location=(-3.0, -2.0, 1.5))
-rim = bpy.context.active_object
-rim.data.energy = 250
-rim.data.color = (0.35, 0.65, 1.0)
-
-# Place 3D comic diorama cards in depth
-panel_files = __PANEL_FILES__
-positions = [(-1.8, 1.5, 0.2), (0.0, 0.0, 0.5), (1.8, 1.6, 0.1)]
-rotations = [(0.0, 0.0, 0.25), (0.0, 0.0, 0.0), (0.0, 0.0, -0.25)]
-
-for idx, img_path in enumerate(panel_files):
-    bpy.ops.mesh.primitive_plane_add(size=3.2, location=positions[idx % len(positions)])
-    card = bpy.context.active_object
-    card.scale = (1.0, 1.35, 1.0)
-    card.rotation_euler = rotations[idx % len(rotations)]
-
-    mat = bpy.data.materials.new(f"PanelMat_{idx}")
+def make_mat(name, rgba, rough=0.35, subsurf=0.2):
+    mat = bpy.data.materials.new(name)
     if not mat.use_nodes:
         mat.use_nodes = True
-    nt = mat.node_tree
-    m_bsdf = nt.nodes.get("Principled BSDF")
-    tex_img = nt.nodes.new("ShaderNodeTexImage")
-    tex_img.image = bpy.data.images.load(img_path)
-    nt.links.new(tex_img.outputs["Color"], m_bsdf.inputs["Base Color"])
-    m_bsdf.inputs["Roughness"].default_value = 0.45
-    card.data.materials.append(mat)
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    bsdf.inputs["Base Color"].default_value = rgba
+    bsdf.inputs["Roughness"].default_value = rough
+    if "Subsurface Weight" in bsdf.inputs:
+        bsdf.inputs["Subsurface Weight"].default_value = subsurf
+    return mat
 
-# Animated 3D camera sweeping through the diorama
-bpy.ops.object.camera_add(location=(0.0, -6.5, 0.4))
+# Forest floor
+bpy.ops.mesh.primitive_plane_add(size=36, location=(0, 0, -1.6))
+ground = bpy.context.active_object
+ground.data.materials.append(make_mat("ForestMoss", (0.07, 0.16, 0.05, 1.0), rough=0.85, subsurf=0.0))
+
+# Build 3D coiled/raised snake body using a tapered 3D curve + bevel
+curve_data = bpy.data.curves.new("SnakeSpineCurve", type='CURVE')
+curve_data.dimensions = '3D'
+curve_data.resolution_u = 32
+curve_data.bevel_depth = 0.34
+curve_data.bevel_resolution = 10
+
+spline = curve_data.splines.new('BEZIER')
+pts = [
+    (-1.1, 0.8, -1.25),
+    (-0.4, 0.1, -0.95),
+    (0.6, 0.5, -1.10),
+    (0.2, -0.4, -0.55),
+    (-0.2, -0.8, 0.15),
+    (0.0, -1.05, 0.85),
+]
+spline.bezier_points.add(len(pts) - 1)
+for i, p in enumerate(pts):
+    bp = spline.bezier_points[i]
+    bp.co = p
+    bp.handle_left_type = 'AUTO'
+    bp.handle_right_type = 'AUTO'
+    # Taper tail at start (0) and swell slightly toward neck/head
+    taper = 0.25 + 0.85 * (i / max(len(pts) - 1, 1))
+    bp.radius = taper
+
+snake_body_obj = bpy.data.objects.new("SnakeBody3D", curve_data)
+scene.collection.objects.link(snake_body_obj)
+snake_body_obj.data.materials.append(make_mat("SnakeScaleGreen", (0.14, 0.62, 0.14, 1.0), rough=0.28, subsurf=0.35))
+
+# Sculpted 3D snake head group at top of neck
+head_parent = bpy.data.objects.new("SnakeHeadRoot", None)
+head_parent.location = (0.0, -1.05, 1.05)
+scene.collection.objects.link(head_parent)
+
+bpy.ops.mesh.primitive_uv_sphere_add(radius=0.52, location=(0.0, 0.0, 0.0))
+cranium = bpy.context.active_object
+cranium.scale = (1.12, 1.25, 0.82)
+cranium.parent = head_parent
+cranium.data.materials.append(make_mat("SnakeHeadGreen", (0.16, 0.68, 0.15, 1.0), rough=0.25, subsurf=0.35))
+
+bpy.ops.mesh.primitive_uv_sphere_add(radius=0.38, location=(0.0, -0.35, -0.06))
+snout = bpy.context.active_object
+snout.scale = (1.05, 1.2, 0.72)
+snout.parent = head_parent
+snout.data.materials.append(make_mat("SnakeSnoutGreen", (0.22, 0.76, 0.18, 1.0), rough=0.25, subsurf=0.35))
+
+# Glossy 3D eyes on head
+for side in (-0.30, 0.30):
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.14, location=(side, -0.24, 0.22))
+    eye = bpy.context.active_object
+    eye.parent = head_parent
+    eye.data.materials.append(make_mat(f"SnakeEye_{side}", (0.95, 0.82, 0.12, 1.0), rough=0.08, subsurf=0.0))
+
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.065, location=(side * 1.08, -0.35, 0.22))
+    pupil = bpy.context.active_object
+    pupil.parent = head_parent
+    pupil.data.materials.append(make_mat(f"SnakePupil_{side}", (0.02, 0.02, 0.02, 1.0), rough=0.05, subsurf=0.0))
+
+# Expression portrait display in 3D space beside/behind the snake for beat reactions
+expr_files = __EXPR_FILES__
+expr_planes = []
+if expr_files:
+    for idx, img_path in enumerate(expr_files):
+        bpy.ops.mesh.primitive_plane_add(size=1.85, location=(0.0, 1.35, 0.95))
+        pl = bpy.context.active_object
+        pl.scale = (1.0, 1.0, 1.0)
+        pl.rotation_euler = (math.radians(90), 0.0, 0.0)
+        pl.hide_render = (idx != 0)
+        pl.hide_viewport = (idx != 0)
+
+        mat = bpy.data.materials.new(f"ExprMat_{idx}")
+        if not mat.use_nodes:
+            mat.use_nodes = True
+        nt = mat.node_tree
+        bsdf = nt.nodes.get("Principled BSDF")
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images.load(img_path)
+        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        bsdf.inputs["Roughness"].default_value = 0.5
+        pl.data.materials.append(mat)
+        expr_planes.append(pl)
+
+# Forest background trees for depth
+tree_coords = [(-3.2, 3.8, 0.2), (3.3, 4.2, 0.3), (-2.2, 7.2, 0.5), (2.4, 7.6, 0.4)]
+for i, tc in enumerate(tree_coords):
+    bpy.ops.mesh.primitive_cylinder_add(radius=0.26, depth=4.5, location=(tc[0], tc[1], tc[2]))
+    tr = bpy.context.active_object
+    tr.data.materials.append(make_mat(f"Bark_{i}", (0.18, 0.11, 0.06, 1.0), rough=0.9, subsurf=0.0))
+
+# Dramatic dark-comedy lighting (warm key + cool rim)
+bpy.ops.object.light_add(type='AREA', location=(3.2, -3.5, 4.5))
+key = bpy.context.active_object
+key.data.energy = 520
+key.data.color = (1.0, 0.88, 0.72)
+
+bpy.ops.object.light_add(type='POINT', location=(-3.0, -1.5, 2.2))
+rim = bpy.context.active_object
+rim.data.energy = 320
+rim.data.color = (0.35, 0.95, 0.55)
+
+# Camera with hook push-in and comedy whip motion
+bpy.ops.object.camera_add(location=(0.0, -4.4, 0.95))
 cam = bpy.context.active_object
 scene.camera = cam
 
-for f in range(1, __TOTAL_FRAMES__ + 1, 4):
+num_expr = len(expr_planes)
+for f in range(1, __TOTAL_FRAMES__ + 1, 2):
     t = (f - 1) / max(__TOTAL_FRAMES__ - 1, 1)
-    cam.location.x = math.sin(t * math.pi * 1.5) * 1.6
-    cam.location.y = -6.8 + t * 2.2
-    cam.location.z = 0.2 + math.sin(t * math.pi) * 0.6
-    cam.rotation_euler = (math.radians(86), 0.0, -cam.location.x * 0.12)
+
+    # Head weave, nod, and sudden comedic double-take
+    head_parent.location.x = math.sin(t * math.pi * 4.0) * 0.28
+    head_parent.location.z = 1.05 + abs(math.sin(t * math.pi * 5.0)) * 0.18
+    head_parent.rotation_euler = (
+        math.radians(8 + math.sin(t * math.pi * 6.0) * 12),
+        math.cos(t * math.pi * 3.0) * 0.14,
+        math.sin(t * math.pi * 3.0) * 0.35,
+    )
+    head_parent.keyframe_insert(data_path="location", frame=f)
+    head_parent.keyframe_insert(data_path="rotation_euler", frame=f)
+
+    # Strong opening hook zoom-in followed by dynamic framing
+    hook_zoom = max(0.0, 1.0 - (t / 0.22))
+    cam.location.x = math.sin(t * math.pi * 2.5) * 0.65
+    cam.location.y = -4.6 + hook_zoom * 1.15 + math.sin(t * math.pi) * 0.45
+    cam.location.z = 0.95 + math.cos(t * math.pi * 2.0) * 0.18
+    cam.rotation_euler = (math.radians(84), 0.0, -cam.location.x * 0.14)
     cam.keyframe_insert(data_path="location", frame=f)
     cam.keyframe_insert(data_path="rotation_euler", frame=f)
 
-# Render PNG frames and assemble with FFmpeg
+    if num_expr > 0:
+        active_idx = min(int(t * num_expr), num_expr - 1)
+        for p_idx, pl in enumerate(expr_planes):
+            hidden = (p_idx != active_idx)
+            pl.hide_render = hidden
+            pl.hide_viewport = hidden
+            pl.keyframe_insert(data_path="hide_render", frame=f)
+            pl.keyframe_insert(data_path="hide_viewport", frame=f)
+
 scene.render.image_settings.file_format = 'PNG'
 scene.render.filepath = "__FRAMES_DIR__/frame_"
 bpy.ops.render.render(animation=True)
@@ -392,19 +488,19 @@ bpy.ops.render.render(animation=True)
     blender_code = (
         blender_code.replace("__FPS__", str(fps))
         .replace("__TOTAL_FRAMES__", str(total_frames))
-        .replace("__PANEL_FILES__", json.dumps(p_str))
+        .replace("__EXPR_FILES__", json.dumps(ordered_paths))
         .replace("__FRAMES_DIR__", str(frames_dir))
     )
 
-    blender_script = WORK_DIR / "scene_3d.py"
+    blender_script = WORK_DIR / "scene_3d_snake.py"
     blender_script.write_text(blender_code, encoding="utf-8")
 
-    print("Rendering 3D frames in Blender...", flush=True)
+    print("Rendering 3D snake dark-comedy frames in Blender...", flush=True)
     subprocess.run(["blender", "--background", "--python", str(blender_script)], check=True)
 
     png_frames = sorted(frames_dir.glob("frame_*.png"))
     if not png_frames:
-        raise RuntimeError("Blender did not render any PNG frames.")
+        raise RuntimeError("Blender did not render any 3D snake frames.")
 
     escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", "\\:")
     style = (
@@ -439,7 +535,8 @@ bpy.ops.render.render(animation=True)
         ],
         check=True,
     )
-    print(f"Final 3D video with captions ready: {final_mp4}", flush=True)
+    print(f"Final 3D snake dark-comedy Short ready: {final_mp4}", flush=True)
+
 
 def upload_to_youtube_short(video_path: Path, story: dict) -> str:
     creds = Credentials(
@@ -458,7 +555,7 @@ def upload_to_youtube_short(video_path: Path, story: dict) -> str:
             "title": story["title"],
             "description": story["description"],
             "tags": story["tags"],
-            "categoryId": "24",
+            "categoryId": "23",
         },
         "status": {
             "privacyStatus": "public",
@@ -472,7 +569,7 @@ def upload_to_youtube_short(video_path: Path, story: dict) -> str:
         _, resp = req.next_chunk()
 
     vid = resp["id"]
-    print(f"Uploaded 3D YouTube Short: https://youtube.com/shorts/{vid}", flush=True)
+    print(f"Uploaded Dark Comedy 3D Snake Short: https://youtube.com/shorts/{vid}", flush=True)
     return vid
 
 
@@ -482,15 +579,16 @@ def main() -> None:
     require_env("YT_CLIENT_SECRET")
     require_env("YT_REFRESH_TOKEN")
 
-    comic, pages = fetch_comic_assets()
-    story = generate_script(gemini_key, comic)
+    crops = prepare_expression_crops()
+    story = generate_dark_comedy_script(gemini_key)
+    print("Generated title:", story["title"], flush=True)
 
     voice_mp3 = WORK_DIR / "voiceover.mp3"
     subs_srt = WORK_DIR / "captions.srt"
     generate_voice_and_srt(story["narration"], voice_mp3, subs_srt)
 
-    final_mp4 = WORK_DIR / "short_3d.mp4"
-    render_3d_blender_video(pages, voice_mp3, subs_srt, final_mp4)
+    final_mp4 = WORK_DIR / "snake_dark_comedy.mp4"
+    render_3d_snake_video(story["expression_beats"], crops, voice_mp3, subs_srt, final_mp4)
     upload_to_youtube_short(final_mp4, story)
 
 
